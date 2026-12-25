@@ -1,0 +1,109 @@
+pixelserv-tls (2.6.9-1) unstable; urgency=low
+
+  * Statistics page: Devices and App telemetry first, counter tables folded,
+    a dash instead of 0% on tiles with nothing to count yet.
+
+ -- hyber-code <hyber-code@users.noreply.github.com>  Mon, 21 Dec 2026 22:40:00 +0000
+
+pixelserv-tls (2.6.8-1) unstable; urgency=high
+
+  * Security: a TLS client naming one of the certificate folder's own files
+    (ca.key, ca.crt, stats.dat ...) as the server name no longer makes
+    pixelserv delete that file.
+  * Build fixes for newer gcc/glibc and dpkg.
+
+ -- hyber-code <hyber-code@users.noreply.github.com>  Mon, 21 Dec 2026 22:00:00 +0000
+
+pixelserv-tls (2.6.7-1) unstable; urgency=medium
+
+  * Only learned telemetry patterns carry a tag, and keep it once confirmed.
+
+ -- hyber-code <hyber-code@users.noreply.github.com>  Wed, 21 Oct 2026 13:00:00 +0100
+
+pixelserv-tls (2.6.6-1) unstable; urgency=medium
+
+  * Short tags on app telemetry patterns: Built in, Learned, Manual.
+
+ -- hyber-code <hyber-code@users.noreply.github.com>  Wed, 21 Oct 2026 10:00:00 +0100
+
+pixelserv-tls (2.6.5-1) unstable; urgency=medium
+
+  * Wording and colour fixes on the statistics page.
+
+ -- hyber-code <hyber-code@users.noreply.github.com>  Mon, 19 Oct 2026 12:00:00 +0100
+
+pixelserv-tls (2.6.4-1) unstable; urgency=medium
+
+  * Cleaner HTTPS outcome bar; new telemetry patterns first in the list.
+
+ -- hyber-code <hyber-code@users.noreply.github.com>  Mon, 19 Oct 2026 08:00:00 +0100
+
+pixelserv-tls (2.6.3-1) unstable; urgency=medium
+
+  * The statistics page only asks for attention when you can act; expected
+    failures (app telemetry, TVs, consoles, ignored devices) are left out;
+    a client hanging up is "client left", not an unknown error.
+
+ -- hyber-code <hyber-code@users.noreply.github.com>  Mon, 19 Oct 2026 07:30:00 +0100
+
+pixelserv-tls (2.6.2-1) unstable; urgency=medium
+
+  * Buttons and the auto refresh keep opened lists open and the scroll place.
+
+ -- hyber-code <hyber-code@users.noreply.github.com>  Sat, 17 Oct 2026 17:00:00 +0100
+
+pixelserv-tls (2.6.1-1) unstable; urgency=medium
+
+  * The HTTPS outcome and the acceptance rate leave expected app telemetry
+    out, following current decisions (also for earlier failures).
+
+ -- hyber-code <hyber-code@users.noreply.github.com>  Sat, 17 Oct 2026 16:00:00 +0100
+
+pixelserv-tls (2.6.0-1) unstable; urgency=medium
+
+  * App telemetry (apps ignore user-installed CAs) is told apart from a
+    missing certificate: built-in list, learned patterns, page buttons,
+    domains.list and /domains.txt. PlayStation counts as a console.
+
+ -- hyber-code <hyber-code@users.noreply.github.com>  Sat, 17 Oct 2026 10:00:00 +0100
+
+pixelserv-tls (2.5.2-1) unstable; urgency=medium
+
+  * The log level needs the statistics page key; failed handshakes are logged
+    at notice level; per-client connection limit (-M); 30 s keep-alive.
+
+ -- hyber-code <hyber-code@users.noreply.github.com>  Sun, 11 Oct 2026 13:00:00 +0100
+
+pixelserv-tls (2.5.1-1) unstable; urgency=medium
+
+  * New deploy/new-ca.sh to replace the CA with a new 5-year one.
+  * Documentation fixes; reproducible Proxmox deploy script.
+
+ -- hyber-code <hyber-code@users.noreply.github.com>  Sun, 11 Oct 2026 12:00:00 +0100
+
+pixelserv-tls (2.5.0-1) unstable; urgency=medium
+
+  * Certificates are created during the TLS handshake: the first HTTPS request
+    for a new host works.
+  * TLS handshakes run in the connection threads: a slow client no longer stalls
+    the server.
+  * Security fixes: server name validation, private key files, header injection
+    in redirects, signal handling.
+  * IPv6, HEAD, WebP/SVG/CSS/JSON replies, device table on the statistics page.
+  * See /usr/share/doc/pixelserv-tls/changelog.gz for the full list.
+
+ -- hyber-code <hyber-code@users.noreply.github.com>  Mon, 05 Oct 2026 12:00:00 +0100
+
+pixelserv-tls (2.4-2) unstable; urgency=medium
+
+  * Modernised fork: OpenSSL 3 build fix, ECDSA leaf certificates, TLS 1.2+,
+    security fixes (POST overflow, missing-CA crash), systemd unit.
+  * Native packaging for Debian, Ubuntu and Raspberry Pi OS (no more MIPS-only build).
+
+ -- hyber-code <hyber-code@users.noreply.github.com>  Tue, 29 Sep 2026 16:20:00 +0100
+
+pixelserv-tls (2.4-1) stable; urgency=medium
+
+  * v2.4
+
+ -- kvic <https://github.com/kvic-z>  Fri, 16 Jul 2021 18:38:56 +0000

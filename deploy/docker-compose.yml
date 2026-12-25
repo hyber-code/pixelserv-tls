@@ -1,0 +1,29 @@
+# docker compose -f deploy/docker-compose.yml up -d --build   (run from the repo root)
+# ./certs must contain ca.crt and ca.key and be owned by uid 65534: chown -R 65534:65534 certs
+services:
+  pixelserv-tls:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: pixelserv-tls
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      # statistics page: https://<ip>:4443/servstats. Use "127.0.0.1:4443:4443" to keep it off the network.
+      - "4443:4443"
+    volumes:
+      - ../certs:/var/cache/pixelserv
+      # optional: Pi-hole's lease file gives the statistics page device names and MAC addresses
+      # - /etc/pihole/dhcp.leases:/leases:ro
+    # command: ["-f", "-z", "/var/cache/pixelserv", "-A", "4443", "-l", "2", "-L", "/leases"]
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    # DAC_OVERRIDE: the program reads ca.key (mode 600, owned by 65534) before it drops from root to "nobody"
+    cap_add: [NET_BIND_SERVICE, SETUID, SETGID, CHOWN, DAC_OVERRIDE]
+    security_opt:
+      - no-new-privileges:true
+    # IPv6: Docker publishes IPv4 only by default. To answer on IPv6 too, enable IPv6 in the Docker
+    # daemon, or use "network_mode: host" and let pixelserv-tls listen on the host's addresses.

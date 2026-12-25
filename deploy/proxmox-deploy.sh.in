@@ -1,0 +1,297 @@
+#!/usr/bin/env bash
+# =====================================================================================
+#  pixelserv-tls  -  one-command install / upgrade for a Proxmox LXC container
+#
+#  Run on the PROXMOX HOST as root:      bash proxmox-deploy.sh
+#
+#  It asks for the container ID, finds out everything else by itself, takes a Proxmox
+#  snapshot and a file backup, installs or upgrades pixelserv-tls @VERSION@ inside the
+#  container, tests it, and writes everything to /root/pixelserv-tls-deploy-<time>.txt
+#  Nothing is downloaded from GitHub: the source code is inside this file.
+#  No password, token or key is asked for or stored.
+# =====================================================================================
+APP=pixelserv-tls
+NEW_VERSION='@VERSION@'
+TS=$(date +%Y%m%d-%H%M%S)
+LOG=/root/${APP}-deploy-${TS}.txt
+SNAP=pixelserv-pre-${TS}
+BACKUP_DIR=/root/pixelserv-backup-${TS}
+WORK=$(mktemp -d /tmp/pixelserv-deploy.XXXXXX)
+SELF=$(readlink -f "${BASH_SOURCE[0]:-$0}")
+ADMIN_PORT=4443
+CTID=
+SNAP_OK=0
+BACKUP_OK=0
+CHANGES=()
+PASSES=()
+FAILS=()
+STEP_N=0
+STEP_TOTAL=9
+
+# ---------------------------------------------------------------- output and logging
+exec 3>&1
+: > "$LOG" && chmod 600 "$LOG"
+exec > >(tee -a "$LOG") 2>&1
+
+line()  { printf '%s\n' "------------------------------------------------------------------------"; }
+say()   { printf '%s\n' "$*"; }
+step()  { STEP_N=$((STEP_N + 1)); echo; line; printf '[%s/%s] %s   (%s)\n' "$STEP_N" "$STEP_TOTAL" "$1" "$(date +%H:%M:%S)"; line; }
+ask()   { # ask "prompt" [default]  -> REPLY. Reads the keyboard, writes the answer to the log.
+  local p=$1 d=${2:-}
+  { printf '%s ' "$p" > /dev/tty; } 2>/dev/null || printf '%s ' "$p"
+  { IFS= read -r REPLY < /dev/tty; } 2>/dev/null || IFS= read -r REPLY || REPLY=
+  REPLY=${REPLY:-$d}
+  printf 'PROMPT: %s -> %s\n' "$p" "$REPLY" >> "$LOG"
+}
+confirm() { # confirm "question" Y|N  -> 0 yes, 1 no
+  local def=${2:-Y} hint='[Y/n]'
+  [ "$def" = N ] && hint='[y/N]'
+  ask "$1 $hint" "$def"
+  case "$REPLY" in [Yy]*) return 0 ;; *) return 1 ;; esac
+}
+pause_guide() { # pause_guide "title" "text"   (stops until Enter is pressed)
+  echo; line; printf 'MANUAL STEP: %s\n' "$1"; line
+  printf '%s\n' "$2"; line
+  ask "Press Enter when you are done (or Enter to skip)..."
+}
+
+# ---------------------------------------------------------------- rollback
+rollback_cmd_snapshot() { printf 'pct shutdown %s --timeout 30 || pct stop %s; pct rollback %s %s; pct start %s' "$CTID" "$CTID" "$CTID" "$SNAP" "$CTID"; }
+rollback_cmd_files()    { printf 'pct exec %s -- bash %s/restore.sh' "$CTID" "$BACKUP_DIR"; }
+print_rollback() {
+  echo; line; echo "ROLLBACK (copy these if anything looks wrong):"
+  echo "  A) whole container back to before this script (snapshot ${SNAP}):"
+  echo "       $(rollback_cmd_snapshot)"
+  echo "  B) only the app files (quick, keeps everything else in the container):"
+  echo "       $(rollback_cmd_files)"
+  line
+}
+do_rollback() {
+  echo "How do you want to roll back?"
+  echo "  1) whole container (snapshot ${SNAP})   2) app files only (backup)   3) leave it as it is"
+  ask "Choose 1, 2 or 3 [3]:" 3
+  case "$REPLY" in
+    1) if [ "$SNAP_OK" = 1 ]; then
+         say "Rolling back the container to snapshot ${SNAP} ..."
+         pct shutdown "$CTID" --timeout 30 || pct stop "$CTID"
+         pct rollback "$CTID" "$SNAP" && pct start "$CTID" && say "Container rolled back and started." \
+           || say "Rollback command failed: run it by hand: $(rollback_cmd_snapshot)"
+       else say "No snapshot was taken, so this is not possible. Use option 2."; fi ;;
+    2) if [ "$BACKUP_OK" = 1 ]; then
+         pct exec "$CTID" -- bash "$BACKUP_DIR/restore.sh" || say "restore.sh reported a problem: see the output above"
+       else say "No backup was taken yet; nothing to restore."; fi ;;
+    *) say "Nothing changed by the rollback. The log is ${LOG}" ;;
+  esac
+}
+fail_step() { # fail_step "what failed"  -> stop, show, offer rollback
+  echo; line; printf 'FAILED: %s\n' "$1"; line
+  print_rollback
+  if [ "$STEP_N" -ge 5 ]; then do_rollback; else say "Nothing was changed in the container yet."; fi
+  echo; say "Stopped. The log is in ${LOG}"
+  cleanup; exit 1
+}
+cleanup() { rm -rf "$WORK"; }
+trap 'echo; echo "Interrupted."; [ "$STEP_N" -ge 5 ] && print_rollback; cleanup; exit 130' INT TERM
+
+# ---------------------------------------------------------------- talking to the container
+ct()      { pct exec "$CTID" -- "$@"; }
+ctsh()    { pct exec "$CTID" -- bash -c "$1"; }
+ct_step() { # ct_step name  -> runs a step of the helper script in the container, keeps CHANGED/RESULT lines
+  local out=$WORK/step-$1.out rc
+  pct exec "$CTID" -- bash /root/pixelserv-ct.sh "$@" 2>&1 | tee "$out"
+  rc=${PIPESTATUS[0]}
+  while IFS= read -r l; do CHANGES+=("${l#CHANGED|}"); done < <(grep '^CHANGED|' "$out")
+  return "$rc"
+}
+ct_get()  { pct exec "$CTID" -- bash -c ". /root/.pixelserv-deploy.env 2>/dev/null; printf '%s' \"\${$1:-}\""; }
+
+# =====================================================================================
+echo "pixelserv-tls ${NEW_VERSION} deploy for Proxmox"
+echo "Started $(date)   log file: ${LOG}"
+echo "Host: $(hostname)   $(pveversion 2>/dev/null | head -1)"
+[ "$(id -u)" = 0 ] || { echo "Run this as root on the Proxmox host."; exit 1; }
+command -v pct >/dev/null || { echo "pct not found: this must run on the Proxmox host, not inside a container."; exit 1; }
+
+# ---------------------------------------------------------------- 1. choose the container
+step "Choose the container"
+mapfile -t CTLINES < <(pct list | tail -n +2)
+[ "${#CTLINES[@]}" -gt 0 ] || { echo "No containers found."; exit 1; }
+i=0; for l in "${CTLINES[@]}"; do i=$((i + 1)); printf '  %2d) %s\n' "$i" "$l"; done
+ask "Enter the container ID (CTID, for example 101) or its number in the list:"
+CHOICE=$REPLY
+for l in "${CTLINES[@]}"; do set -- $l; [ "$1" = "$CHOICE" ] && CTID=$1; done
+if [ -z "$CTID" ] && [[ "$CHOICE" =~ ^[0-9]+$ ]] && [ "$CHOICE" -ge 1 ] && [ "$CHOICE" -le "${#CTLINES[@]}" ]; then
+  set -- ${CTLINES[$((CHOICE - 1))]}; CTID=$1
+fi
+[ -n "$CTID" ] || { echo "'$CHOICE' is not a container on this host."; exit 1; }
+printf 'Using container %s\n' "$CTID"
+BACKUP_NOTE=$BACKUP_DIR
+print_rollback
+
+# ---------------------------------------------------------------- 2. pre-checks
+step "Pre-checks (container, disk space, current state)"
+pct status "$CTID" >/dev/null 2>&1 || { echo "Container ${CTID} does not exist."; exit 1; }
+echo "pct status: $(pct status "$CTID")"
+echo "--- pct config ${CTID}"; pct config "$CTID" | grep -Ev '^(password|ssh|sshkeys)' ; echo "---"
+if ! pct status "$CTID" | grep -q running; then
+  confirm "Container ${CTID} is not running. Start it now?" Y || { echo "Cannot continue with a stopped container."; exit 1; }
+  pct start "$CTID" || { echo "Could not start the container."; exit 1; }
+  for _ in 1 2 3 4 5 6 7 8 9 10; do pct exec "$CTID" -- true 2>/dev/null && break; sleep 2; done
+fi
+pct exec "$CTID" -- true || { echo "pct exec does not work for container ${CTID}."; exit 1; }
+if ! ct sh -c 'command -v bash >/dev/null'; then
+  echo "bash is missing in the container: installing it ..."
+  ct sh -c 'apt-get update -qq && apt-get install -y bash || apk add bash || dnf install -y bash' || { echo "Could not install bash."; exit 1; }
+fi
+
+# the helper script and the source code go into the container
+cat > "$WORK/px-ct.sh" <<'PXCT_EOF'
+@CTSCRIPT@
+PXCT_EOF
+awk '/^__PIXELSERV_PAYLOAD__$/{f=1;next} f' "$SELF" | base64 -d > "$WORK/pixelserv-src.tar.gz" 2>/dev/null
+[ -s "$WORK/pixelserv-src.tar.gz" ] && tar -tzf "$WORK/pixelserv-src.tar.gz" >/dev/null 2>&1 \
+  || { echo "The source code inside this script is damaged: download or copy the script again."; exit 1; }
+{ echo "TS='${TS}'"; echo "NEW_VERSION='${NEW_VERSION}'"; echo "ADMIN_PORT='${ADMIN_PORT}'"; echo "SNAP='${SNAP}'"; } > "$WORK/deploy.env"
+pct push "$CTID" "$WORK/px-ct.sh" /root/pixelserv-ct.sh --perms 0700 || { echo "pct push failed."; exit 1; }
+pct push "$CTID" "$WORK/pixelserv-src.tar.gz" /root/pixelserv-src.tar.gz --perms 0600 || { echo "pct push failed."; exit 1; }
+pct push "$CTID" "$WORK/deploy.env" /root/.pixelserv-deploy.env --perms 0600 || { echo "pct push failed."; exit 1; }
+
+ct_step detect || fail_step "Could not inspect the container."
+MODE=$(ct_get MODE); OLD_VERSION=$(ct_get OLD_VERSION); CT_IP=$(ct_get CT_IP); OS_NAME=$(ct_get OS_NAME)
+SERVICE=$(ct_get SERVICE_NAME); RUNNING=$(ct_get RUNNING); FREE_MB=$(ct_get FREE_MB); CERT_DIR=$(ct_get CERT_DIR)
+HAS_SYSTEMD=$(ct_get HAS_SYSTEMD); HAS_DOCKER=$(ct_get HAS_DOCKER); OLD_ARGS=$(ct_get ARGS)
+echo
+echo "  Container ${CTID}:  ${OS_NAME}   IP ${CT_IP}   free disk ${FREE_MB} MB"
+case "$MODE" in
+  native)  KIND=upgrade;  echo "  Found: systemd service '${SERVICE}' (running: ${RUNNING}), version ${OLD_VERSION:-unknown}" ;;
+  docker)  KIND=upgrade;  echo "  Found: Docker container '${SERVICE}' (running: ${RUNNING}), version ${OLD_VERSION:-unknown}" ;;
+  process) KIND=upgrade;  echo "  Found: a pixelserv-tls process started by hand (not a service), version ${OLD_VERSION:-unknown}" ;;
+  *)       KIND=install;  echo "  Found: no pixelserv-tls in this container" ;;
+esac
+[ -n "$CERT_DIR" ] && echo "  Certificate/data folder: ${CERT_DIR}"
+[ -n "$OLD_ARGS" ] && echo "  Current options: ${OLD_ARGS}"
+
+NEED_MB=800; [ "$MODE" = docker ] && NEED_MB=1600
+[ "${FREE_MB:-0}" -ge "$NEED_MB" ] 2>/dev/null || { echo "Not enough free disk space in the container: ${FREE_MB} MB free, ${NEED_MB} MB needed. Nothing was changed."; cleanup; exit 1; }
+if [ "$MODE" = none ] && [ "$HAS_SYSTEMD" != 1 ]; then
+  echo "This container has no systemd, so a fresh install is not possible here (use a Debian or Ubuntu container). Nothing was changed."; cleanup; exit 1
+fi
+if [ "$MODE" = docker ] && [ "$HAS_DOCKER" != 1 ]; then
+  echo "A Docker container was found but Docker does not answer inside the container. Nothing was changed."; cleanup; exit 1
+fi
+
+echo
+if [ "$KIND" = upgrade ]; then
+  echo "PLAN: UPGRADE ${OLD_VERSION:-unknown} -> ${NEW_VERSION}. Your CA, certificates and statistics are kept."
+  echo "      The statistics page can move to its own port ${ADMIN_PORT} (safer: it is then not on ports 80/443)."
+  echo "      If it moves, the address changes to https://${CT_IP}:${ADMIN_PORT}/servstats"
+  if confirm "Move the statistics page to port ${ADMIN_PORT}?" N; then ADMIN=yes; else ADMIN=no; fi
+else
+  echo "PLAN: FRESH INSTALL of ${NEW_VERSION}: build, create a CA, systemd service, statistics on port ${ADMIN_PORT}."
+  ADMIN=yes
+fi
+confirm "Take a snapshot and a backup, then go ahead?" Y || { echo "Stopped by you. Nothing was changed."; cleanup; exit 0; }
+echo "ADMIN='${ADMIN}'" > "$WORK/admin.env"; pct push "$CTID" "$WORK/admin.env" /root/.pixelserv-admin.env --perms 0600
+ct sh -c 'cat /root/.pixelserv-admin.env >> /root/.pixelserv-deploy.env && rm -f /root/.pixelserv-admin.env'
+
+# ---------------------------------------------------------------- 3. snapshot
+step "Proxmox snapshot of container ${CTID}"
+if pct snapshot "$CTID" "$SNAP" --description "before pixelserv-tls ${NEW_VERSION} deploy ${TS}"; then
+  pct listsnapshot "$CTID" | grep -qw "$SNAP" && SNAP_OK=1
+fi
+if [ "$SNAP_OK" = 1 ]; then
+  echo "Snapshot ${SNAP} taken."
+else
+  echo "A snapshot was NOT possible (the container storage may not support snapshots)."
+  echo "Alternative: make a full backup first with:  vzdump ${CTID} --mode stop --compress zstd"
+  confirm "Continue with the file backup inside the container only?" N || { echo "Stopped. Nothing was changed."; cleanup; exit 1; }
+fi
+print_rollback
+
+# ---------------------------------------------------------------- 4. backup
+step "Back up the app config and data inside the container"
+ct_step backup || fail_step "The backup failed."
+BACKUP_OK=1
+
+# ---------------------------------------------------------------- 5. build
+step "Install the build tools and build ${NEW_VERSION} (the running app is not touched yet)"
+ct_step deps  || fail_step "Installing the build tools failed."
+ct_step build || fail_step "The build failed (the old version is still running and untouched)."
+
+# ---------------------------------------------------------------- 6. switch
+step "Switch to the new version"
+ct_step switch || fail_step "Switching to the new version failed."
+
+# ---------------------------------------------------------------- 7. diagnosis
+step "Full diagnosis"
+ct_step diagnose
+mapfile -t RES < <(grep '^RESULT|' "$WORK/step-diagnose.out")
+# checks made from the Proxmox host (what your other devices see)
+CT_IP=$(ct_get CT_IP); HTTP_PORT=$(ct_get HTTP_PORT); TLS_PORT=$(ct_get TLS_PORT); ADMIN_NOW=$(ct_get ADMIN_NOW)
+code=$(curl -s -m 8 -o /dev/null -w '%{http_code}' "http://${CT_IP}:${HTTP_PORT}/generate_204" 2>&1)
+if [ "$code" = 204 ]; then RES+=("RESULT|PASS|reachable-from-proxmox-host|http://${CT_IP}:${HTTP_PORT}/generate_204 -> 204")
+else RES+=("RESULT|FAIL|reachable-from-proxmox-host|http://${CT_IP}:${HTTP_PORT}/generate_204 -> ${code} (firewall?)"); fi
+code=$(curl -sk -m 8 -o /dev/null -w '%{http_code}' "https://${CT_IP}:${TLS_PORT}/x.gif" 2>&1)
+if [ "$code" = 200 ]; then RES+=("RESULT|PASS|https-reachable-from-proxmox-host|https://${CT_IP}:${TLS_PORT}/ -> 200")
+else RES+=("RESULT|FAIL|https-reachable-from-proxmox-host|https://${CT_IP}:${TLS_PORT}/ -> ${code}"); fi
+echo; line; echo "RESULTS"; line
+for r in "${RES[@]}"; do
+  IFS='|' read -r _ st nm det <<< "$r"
+  printf '  [%s]  %-34s %s\n' "$st" "$nm" "$det"
+  if [ "$st" = PASS ]; then PASSES+=("$nm"); else FAILS+=("$nm: $det"); fi
+done
+line
+[ "${#FAILS[@]}" -eq 0 ] || fail_step "These checks failed: $(printf '%s; ' "${FAILS[@]}")"
+
+# ---------------------------------------------------------------- 8. manual steps
+step "Manual steps"
+NEW_CA=$(ct_get NEW_CA)
+if [ "$NEW_CA" = 1 ]; then
+  pause_guide "Trust the new CA on your devices (only needed once)" "A new CA was created, because there was none. Devices only stop showing HTTPS warnings for blocked
+sites when they trust it. Do this on each device you care about:
+
+  1. On the device, open a browser and go to:     http://${CT_IP}/ca.crt
+  2. Android:  open the downloaded file -> name it 'pixelserv' -> install as 'CA certificate'
+               (Settings > Security > Encryption & credentials > Install a certificate > CA certificate).
+     iPhone:   Settings > 'Profile Downloaded' > Install, then Settings > General > About >
+               Certificate Trust Settings > switch it on.
+     Windows:  double-click ca.crt > Install Certificate > Local Machine > 'Trusted Root Certification Authorities'.
+  3. TVs, game consoles and the NVIDIA Shield usually cannot install it: ignore those, the
+     statistics page leaves them out by itself."
+  pause_guide "Point your DNS blocker at this container" "In Pi-hole / AdGuard Home, make blocked domains answer with the container IP ${CT_IP}
+(and its IPv6 address, if devices use IPv6), so blocked ads get an instant empty reply.
+
+  Pi-hole:  open the Pi-hole web page > Settings > All settings (or DNS) > find 'Blocking mode'
+            (names differ between versions) > choose the custom IP option > enter ${CT_IP} > Save.
+  AdGuard:  Settings > DNS settings > Blocking mode > Custom IP > ${CT_IP}.
+Pi-hole's own web page also uses port 80: if it runs on the same IP as pixelserv, give one of them another IP/port."
+fi
+if [ "$ADMIN_NOW" = 1 ]; then SP="https://${CT_IP}:${ADMIN_PORT}/servstats"; else SP="http://${CT_IP}/servstats"; fi
+pause_guide "Look at the statistics page" "  1. On your PC or phone open:   ${SP}
+     (a certificate warning is normal until the CA is trusted: choose 'Advanced' > 'Continue'.)
+  2. Check the top line says 'All good' or 'Needs attention', and that 'Requests since <date>' kept
+     its old date (your statistics were not reset).
+  3. Scroll to 'Devices' at the end. A device is listed only if it failed 500+ times in 7 days and was
+     hardly ever served. If a device can never trust the CA, press 'Ignore' on it.
+  4. Bookmark the address above. Reset statistics is the last button on that page: do not press it
+     unless you want to start from zero."
+
+# ---------------------------------------------------------------- 9. summary
+step "Summary"
+NEW_RUN=$(ct_get RUNNING_VERSION)
+echo "What changed:"
+for c in "${CHANGES[@]}"; do echo "  - $c"; done
+echo
+echo "Version:  old ${OLD_VERSION:-none (fresh install)}   ->   new ${NEW_RUN:-$NEW_VERSION}"
+echo "Container ${CTID} (${CT_IP}):   statistics page ${SP}"
+echo "Checks:   ${#PASSES[@]} PASS, ${#FAILS[@]} FAIL"
+for p in "${PASSES[@]}"; do echo "  PASS  $p"; done
+for f in "${FAILS[@]}"; do echo "  FAIL  $f"; done
+echo "Log file:  ${LOG}"
+echo "Backup in the container: ${BACKUP_DIR}"
+print_rollback
+echo "When you are happy after a few days you can delete the snapshot:  pct delsnapshot ${CTID} ${SNAP}"
+cleanup
+exit 0
+
+__PIXELSERV_PAYLOAD__

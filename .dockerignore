@@ -1,0 +1,6 @@
+# never send the CA key to the Docker build
+certs
+**/ca.key*
+.git
+.github
+*.deb

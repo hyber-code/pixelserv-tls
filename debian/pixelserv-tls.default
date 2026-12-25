@@ -1,0 +1,6 @@
+# Extra command line options for pixelserv-tls, e.g. a listening address or -l 3
+# The service always runs with: -f -u pixelserv -z /var/lib/pixelserv
+#   -A 4443   statistics page at https://<ip>:4443/servstats (only on this port, not on 80 and 443)
+#   -l 2      log level: warnings and above
+#   -L FILE   DHCP lease file for device names (default: Pi-hole and dnsmasq locations are tried)
+PIXELSERV_OPTS="-A 4443 -l 2"

@@ -1,0 +1,164 @@
+name: build
+on:
+  push:
+    branches: [master]          # only the main branch; PRs are covered below, so no double runs
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE*'
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE*'
+  workflow_dispatch:            # lets you start a full run by hand from the Actions tab
+
+permissions:
+  contents: read
+
+# a newer push to the same branch or PR cancels the older run still in progress
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build and test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install deps
+        run: sudo apt-get update && sudo apt-get install -y autoconf automake libssl-dev curl openssl python3 netcat-openbsd
+      - name: Build
+        run: autoreconf -i && ./configure && make
+      - name: Binary size
+        run: ls -l pixelserv-tls && size pixelserv-tls
+      - name: Unit checks
+        run: bash tests/unit.sh
+      - name: Smoke test
+        run: sudo bash tests/smoke.sh ./pixelserv-tls
+      - name: Regression tests
+        run: sudo bash tests/regress.sh ./pixelserv-tls
+
+  deploy-script:
+    name: Proxmox deploy script is up to date
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash tools/check-proxmox-deploy.sh
+
+  sanitizers:
+    name: AddressSanitizer and UBSan
+    if: github.event_name != 'pull_request'   # heavy job: master and manual runs only
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install deps
+        run: sudo apt-get update && sudo apt-get install -y autoconf automake libssl-dev curl openssl python3 netcat-openbsd
+      - name: Build with ASan and UBSan
+        run: |
+          autoreconf -i && ./configure
+          make EXTRA_CFLAGS="-g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer" EXTRA_LDFLAGS="-fsanitize=address,undefined"
+      - name: Smoke, regression and malformed-request fuzz
+        run: |
+          export ASAN_OPTIONS=detect_leaks=0
+          sudo -E bash tests/smoke.sh ./pixelserv-tls
+          sudo -E bash tests/regress.sh ./pixelserv-tls
+          sudo -E bash tests/fuzz.sh ./pixelserv-tls
+
+  threads:
+    name: ThreadSanitizer
+    if: github.event_name != 'pull_request'   # heavy job: master and manual runs only
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install deps
+        run: sudo apt-get update && sudo apt-get install -y autoconf automake libssl-dev curl openssl python3 netcat-openbsd
+      - name: Build with TSan
+        run: |
+          autoreconf -i && ./configure
+          make EXTRA_CFLAGS="-g -O1 -fsanitize=thread -fno-omit-frame-pointer" EXTRA_LDFLAGS="-fsanitize=thread"
+      - name: Regression tests
+        run: sudo -E env TSAN_OPTIONS="halt_on_error=1 suppressions=$PWD/tests/tsan.supp" bash tests/regress.sh ./pixelserv-tls
+
+  warnings:
+    name: warnings and static analysis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install deps
+        run: sudo apt-get update && sudo apt-get install -y autoconf automake libssl-dev clang cppcheck
+      - name: Build with gcc, all warnings are errors
+        run: autoreconf -i && ./configure && make EXTRA_CFLAGS="-Werror -Wall -Wextra -Wno-unused-parameter"
+      - name: Build with clang, all warnings are errors
+        run: make clean && make CC=clang EXTRA_CFLAGS="-Werror -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation"
+      - name: cppcheck
+        run: cppcheck --error-exitcode=1 --enable=warning,portability --inline-suppr --suppress=missingIncludeSystem --suppress=unusedFunction -DDROP_ROOT -DIF_MODE -DOPENSSL_VERSION_NUMBER=0x30000000L -DVERSION=\"x\" -DDEFAULT_PEM_PATH=\"/x\" -I . pixelserv.c socket_handler.c certs.c clients.c domains.c util.c logger.c
+
+  musl:
+    name: Alpine (musl)
+    if: github.event_name != 'pull_request'   # heavy job: master and manual runs only
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and test inside Alpine
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src alpine:3 sh -c '
+            apk add --no-cache build-base autoconf automake openssl-dev linux-headers bash curl openssl python3 netcat-openbsd coreutils &&
+            autoreconf -i && ./configure && make &&
+            bash tests/smoke.sh ./pixelserv-tls && bash tests/regress.sh ./pixelserv-tls'
+
+  deb:
+    name: Debian package
+    if: github.event_name != 'pull_request'   # heavy job: master and manual runs only
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the package
+        run: |
+          sudo apt-get update && sudo apt-get install -y build-essential debhelper autoconf automake libssl-dev lintian
+          dpkg-buildpackage -us -uc -b
+          mkdir -p out && mv ../pixelserv-tls_*.deb out/
+          dpkg-deb -I out/*.deb
+          lintian out/*.deb || true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: deb
+          path: out/*.deb
+
+  docker:
+    name: container image
+    if: github.event_name != 'pull_request'   # heavy job: master and manual runs only
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - name: Build the image and start it
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/Dockerfile
+          load: true
+          tags: pixelserv-tls:test
+      - name: The container answers HTTP and HTTPS
+        run: |
+          mkdir certs && openssl req -x509 -newkey rsa:2048 -nodes -days 3 -keyout certs/ca.key -out certs/ca.crt -subj "/CN=ci" 2>/dev/null
+          sudo chown -R 65534:65534 certs
+          docker run -d --name px -p 18080:80 -p 18443:443 -v "$PWD/certs:/var/cache/pixelserv" pixelserv-tls:test
+          sleep 3
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/generate_204)" = 204
+          curl -s --cacert certs/ca.crt --resolve ci.example.com:18443:127.0.0.1 -o /dev/null -w '%{http_code}\n' https://ci.example.com:18443/ | grep -q 200
+          docker logs px
+          docker stop px
+      - name: Build amd64, arm64 (Pi 4/5) and armv7 (Pi 2/3 32-bit)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: false

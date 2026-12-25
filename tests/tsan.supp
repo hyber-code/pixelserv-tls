@@ -1,0 +1,11 @@
+# ThreadSanitizer suppressions for tests/regress.sh.
+# The statistics counters have one writer (the main thread); the statistics page and the
+# metrics output only read them and may see a value that is a moment old. That is by design.
+race:get_stats
+race:get_stats_html
+race:get_metrics
+race:html_row
+race:stats_save
+race:stats_save_periodic
+race:stats_add_request
+race:stats_add_thread

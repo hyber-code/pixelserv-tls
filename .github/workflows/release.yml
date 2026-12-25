@@ -1,0 +1,88 @@
+name: release
+# Push a tag like v2.5.0 to publish binaries and a Debian package, or start it by hand
+# (Actions > release > Run workflow) with the version: then it creates the tag on the chosen
+# branch itself. The version must match configure.ac.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag, for example v2.5.2 (must match the version in configure.ac)'
+        required: true
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag matches the version in configure.ac
+        run: |
+          v=$(sed -n 's/^AC_INIT(\[pixelserv-tls\], \[\([^]]*\)\].*/\1/p' configure.ac)
+          echo "tag $TAG, configure.ac $v"
+          [ "$TAG" = "v$v" ]
+
+  static:
+    needs: check
+    name: static binary (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-latest }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build a static musl binary in Alpine
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src alpine:3 sh -c '
+            apk add --no-cache build-base autoconf automake openssl-dev openssl-libs-static linux-headers &&
+            autoreconf -i && ./configure --enable-static && make'
+          mkdir out && cp pixelserv-tls out/pixelserv-tls-${{ env.TAG }}-linux-${{ matrix.arch }}
+          file out/* || true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: static-${{ matrix.arch }}
+          path: out/*
+
+  deb:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          sudo apt-get update && sudo apt-get install -y build-essential debhelper autoconf automake libssl-dev
+          dpkg-buildpackage -us -uc -b
+          mkdir out && mv ../pixelserv-tls_*.deb out/
+          cp deploy/proxmox-deploy.sh out/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: deb
+          path: out/*
+
+  publish:
+    needs: [static, deb]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist && sha256sum * > SHA256SUMS && cd ..
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "${{ github.repository }}" --clobber
+          else
+            # started by hand: this creates the tag on the commit that was built
+            gh release create "$TAG" dist/* --repo "${{ github.repository }}" --target "${{ github.sha }}" \
+              --title "pixelserv-tls ${TAG#v}" --generate-notes
+          fi

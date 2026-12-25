@@ -1,0 +1,21 @@
+See README.md for install options (installer script, Docker, .deb, systemd).
+Requirements: a C compiler, autoconf, automake and OpenSSL 1.1.1 or newer with its development files.
+
+Installation Instructions
+*************************
+
+To build and install natively under Linux,
+    autoreconf -i
+    ./configure
+    make
+    make install
+
+Then copy 'pixelserv-tls' binary to a directory of your choice e.g /usr/local/bin.
+
+To cross compile, export the environment variables AR, CC, AS, LD, RANLIB and STRIP so they
+point to the cross-compiler's tools. Then
+
+    autoreconf -i
+    ./configure
+    make
+

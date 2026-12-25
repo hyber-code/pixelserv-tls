@@ -1,0 +1,14 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: pixelserv-tls
+Source: https://github.com/hyber-code/pixelserv-tls
+Comment: Modified version of https://github.com/kvic-z/pixelserv-tls 2.4
+
+Files: *
+Copyright: mstombs, HunterZ, kvic-z and contributors
+           2026 hyber-code
+License: LGPL-3
+ This program is free software, licensed under the GNU Lesser General Public
+ License version 3. It comes with no warranty.
+ .
+ On Debian systems the full texts are in /usr/share/common-licenses/LGPL-3 and
+ /usr/share/common-licenses/GPL-3.
